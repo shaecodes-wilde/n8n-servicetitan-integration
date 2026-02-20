@@ -1,0 +1,212 @@
+{
+  "name": "Portal-ServiceTitan-Error-Handler",
+  "nodes": [
+    {
+      "parameters": {
+        "workflowIds": {
+          "mode": "list",
+          "value": []
+        }
+      },
+      "id": "error-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract error details from the error trigger\nconst execution = $input.first().json;\n\n// Extract error information\nconst errorDetails = {\n  workflowId: execution.workflow?.id || 'unknown',\n  workflowName: execution.workflow?.name || 'unknown',\n  executionId: execution.execution?.id || 'unknown',\n  errorMessage: execution.execution?.error?.message || 'Unknown error',\n  errorNode: execution.execution?.error?.node?.name || 'unknown',\n  errorTimestamp: new Date().toISOString(),\n  \n  // Try to extract context from execution data\n  proposalId: null,\n  correlationId: null,\n  retryCount: 0\n};\n\n// Try to find proposal context in execution data\ntry {\n  const lastNodeData = execution.execution?.data?.resultData?.lastNodeExecutionStack;\n  if (lastNodeData && lastNodeData.length > 0) {\n    const lastData = lastNodeData[0];\n    if (lastData.data?.main?.[0]?.[0]?.json) {\n      const nodeData = lastData.data.main[0][0].json;\n      errorDetails.proposalId = nodeData.proposalId || null;\n      errorDetails.correlationId = nodeData.correlationId || null;\n      errorDetails.retryCount = nodeData.retryCount || 0;\n    }\n  }\n} catch (e) {\n  // Ignore extraction errors\n}\n\n// Determine if this is a transient error (retryable)\nconst transientPatterns = [\n  /429/i,           // Rate limit\n  /5\\d{2}/i,        // 5xx server errors\n  /timeout/i,\n  /ECONNRESET/i,\n  /ETIMEDOUT/i,\n  /network/i\n];\n\nerrorDetails.isTransient = transientPatterns.some(pattern => \n  pattern.test(errorDetails.errorMessage)\n);\n\n// Calculate retry delay (exponential backoff)\nconst maxRetries = 3;\nerrorDetails.shouldRetry = errorDetails.isTransient && errorDetails.retryCount < maxRetries;\nerrorDetails.retryDelayMs = errorDetails.shouldRetry \n  ? Math.pow(2, errorDetails.retryCount) * 1000  // 1s, 2s, 4s\n  : 0;\nerrorDetails.maxRetriesExceeded = errorDetails.retryCount >= maxRetries;\n\nreturn errorDetails;"
+      },
+      "id": "extract-error-details",
+      "name": "Extract Error Details",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-should-retry",
+              "leftValue": "={{ $json.shouldRetry }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-should-retry",
+      "name": "Should Retry?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [440, 0]
+    },
+    {
+      "parameters": {
+        "amount": "={{ $json.retryDelayMs / 1000 }}",
+        "unit": "seconds"
+      },
+      "id": "wait-for-retry",
+      "name": "Wait (Exponential Backoff)",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [660, -100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log retry attempt\nconst data = $input.first().json;\n\nconsole.log(`Retry attempt ${data.retryCount + 1} for workflow ${data.workflowName}`);\nconsole.log(`Error was: ${data.errorMessage}`);\nconsole.log(`Proposal ID: ${data.proposalId || 'N/A'}`);\n\n// Increment retry count for next attempt\nreturn {\n  ...data,\n  retryCount: data.retryCount + 1,\n  retryAttemptedAt: new Date().toISOString()\n};"
+      },
+      "id": "log-retry",
+      "name": "Log Retry Attempt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, -100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare admin alert email\nconst data = $input.first().json;\n\nconst isMaxRetries = data.maxRetriesExceeded;\nconst subject = isMaxRetries \n  ? `[CRITICAL] Portal-ServiceTitan Sync - Max Retries Exceeded`\n  : `[ERROR] Portal-ServiceTitan Sync Failed - ${data.errorNode}`;\n\nconst emailBody = `\n<h2 style=\"color: ${isMaxRetries ? '#dc3545' : '#ff6600'};\">⚠️ Workflow Error Alert</h2>\n\n<p><strong>${isMaxRetries ? 'Maximum retry attempts exceeded. Manual intervention required.' : 'An error occurred in the Portal-ServiceTitan sync workflow.'}</strong></p>\n\n<hr>\n\n<h3>Error Details</h3>\n<table border=\"1\" cellpadding=\"8\" cellspacing=\"0\" style=\"border-collapse: collapse;\">\n  <tr><td><strong>Workflow</strong></td><td>${data.workflowName}</td></tr>\n  <tr><td><strong>Error Node</strong></td><td>${data.errorNode}</td></tr>\n  <tr><td><strong>Error Message</strong></td><td style=\"color: red;\">${data.errorMessage}</td></tr>\n  <tr><td><strong>Timestamp</strong></td><td>${data.errorTimestamp}</td></tr>\n  <tr><td><strong>Execution ID</strong></td><td>${data.executionId}</td></tr>\n</table>\n\n<hr>\n\n<h3>Context</h3>\n<table border=\"1\" cellpadding=\"8\" cellspacing=\"0\" style=\"border-collapse: collapse;\">\n  <tr><td><strong>Proposal ID</strong></td><td>${data.proposalId || 'N/A'}</td></tr>\n  <tr><td><strong>Correlation ID</strong></td><td>${data.correlationId || 'N/A'}</td></tr>\n  <tr><td><strong>Retry Count</strong></td><td>${data.retryCount} / 3</td></tr>\n  <tr><td><strong>Error Type</strong></td><td>${data.isTransient ? 'Transient (retryable)' : 'Permanent'}</td></tr>\n</table>\n\n<hr>\n\n<h3>Recommended Actions</h3>\n<ol>\n  <li>Check the n8n execution logs for full details</li>\n  <li>Verify API credentials are valid (Portal.io and ServiceTitan)</li>\n  <li>Check if external services are available</li>\n  ${data.proposalId ? `<li>Manually check proposal ${data.proposalId} in Portal.io</li>` : ''}\n  <li>Re-run the workflow after fixing the issue</li>\n</ol>\n\n<p style=\"font-size: 12px; color: #666;\">\n  This alert was generated automatically by the Portal-ServiceTitan Error Handler workflow.\n</p>\n`;\n\nreturn {\n  ...data,\n  emailSubject: subject,\n  emailBody: emailBody\n};"
+      },
+      "id": "prepare-alert-email",
+      "name": "Prepare Alert Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 100]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $env.ADMIN_EMAIL }}",
+        "subject": "={{ $json.emailSubject }}",
+        "emailType": "html",
+        "message": "={{ $json.emailBody }}",
+        "options": {}
+      },
+      "id": "send-alert-email",
+      "name": "Send Admin Alert",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [880, 100],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "GMAIL_CREDENTIAL_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Final logging\nconst data = $input.first().json;\n\nconsole.log('Error alert sent to admin');\nconsole.log(`Workflow: ${data.workflowName}`);\nconsole.log(`Error: ${data.errorMessage}`);\nconsole.log(`Proposal: ${data.proposalId || 'N/A'}`);\n\nreturn {\n  alertSent: true,\n  workflowName: data.workflowName,\n  errorNode: data.errorNode,\n  errorMessage: data.errorMessage,\n  proposalId: data.proposalId,\n  sentAt: new Date().toISOString()\n};"
+      },
+      "id": "log-alert-sent",
+      "name": "Log Alert Sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 100]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Extract Error Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Error Details": {
+      "main": [
+        [
+          {
+            "node": "Should Retry?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Retry?": {
+      "main": [
+        [
+          {
+            "node": "Wait (Exponential Backoff)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Alert Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait (Exponential Backoff)": {
+      "main": [
+        [
+          {
+            "node": "Log Retry Attempt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Retry Attempt": {
+      "main": [
+        [
+          {
+            "node": "Prepare Alert Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Alert Email": {
+      "main": [
+        [
+          {
+            "node": "Send Admin Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Admin Alert": {
+      "main": [
+        [
+          {
+            "node": "Log Alert Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 1,
+  "updatedAt": "2024-01-15T00:00:00.000Z",
+  "versionId": "1"
+}

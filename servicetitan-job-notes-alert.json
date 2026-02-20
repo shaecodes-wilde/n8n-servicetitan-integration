@@ -1,0 +1,228 @@
+{
+  "name": "ServiceTitan-Job-Notes-Missing-Alert",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 10,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Daily at 10AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://auth.servicetitan.io/connect/token",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/x-www-form-urlencoded" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "grant_type",    "value": "client_credentials" },
+            { "name": "client_id",     "value": "={{ $env.ST_CLIENT_ID }}" },
+            { "name": "client_secret", "value": "={{ $env.ST_CLIENT_SECRET }}" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "get-st-token",
+      "name": "Get ServiceTitan Token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const tokenData = $input.first().json;\nconst stToken = tokenData.access_token;\nconst now = new Date();\nconst yesterdayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1, 0, 0, 0, 0));\nconst yesterdayEnd   = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1, 23, 59, 59, 999));\nreturn {\n  stToken,\n  completedOnOrAfter:  yesterdayStart.toISOString(),\n  completedOnOrBefore: yesterdayEnd.toISOString(),\n  calculatedAt: now.toISOString()\n};"
+      },
+      "id": "calculate-date-range",
+      "name": "Calculate Date Range",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 0]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.servicetitan.io/jpm/v2/tenant/{{ $env.ST_TENANT_ID }}/jobs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $json.stToken }}" },
+            { "name": "ST-App-Key",    "value": "={{ $env.ST_APP_KEY }}" }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "jobStatus",          "value": "Completed" },
+            { "name": "completedOnOrAfter",  "value": "={{ $json.completedOnOrAfter }}" },
+            { "name": "completedOnOrBefore", "value": "={{ $json.completedOnOrBefore }}" },
+            { "name": "pageSize",           "value": "200" }
+          ]
+        },
+        "options": { "response": { "response": { "responseFormat": "json" } } }
+      },
+      "id": "fetch-completed-jobs",
+      "name": "Fetch Completed Jobs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, 0],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "check-jobs-exist",
+              "leftValue": "={{ $json.data?.length || 0 }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "has-completed-jobs",
+      "name": "Has Completed Jobs?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [880, 0]
+    },
+    {
+      "parameters": {},
+      "id": "no-jobs-noop",
+      "name": "No Jobs Yesterday",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1100, 150]
+    },
+    {
+      "parameters": {
+        "jsCode": "// For each completed job: fetch notes, then check the last appointment.\n//\n// A job is flagged (missing notes) only when ALL of the following are true:\n//   1. The job has no notes.\n//   2. The last appointment was on the SAME DAY as job completion.\n//   3. The last tech is NOT an excluded office/admin staff member.\n\nconst response = $input.first().json;\nconst jobs     = response.data || [];\nconst stToken  = $('Calculate Date Range').first().json.stToken;\nconst tenantId = $env.ST_TENANT_ID;\nconst appKey   = $env.ST_APP_KEY;\n\nconst EXCLUDED_STAFF = ['Brianne Roberts', 'Kyra Jesso', 'Kirsten Team Member', 'Team Lead', 'Your Name'];\n\nconst isExcludedStaff = (name) => {\n  if (!name) return false;\n  const n = name.toLowerCase();\n  return EXCLUDED_STAFF.some(ex => n.includes(ex.toLowerCase()));\n};\n\nconst isSameUTCDate = (isoA, isoB) => {\n  if (!isoA || !isoB) return false;\n  return isoA.slice(0, 10) === isoB.slice(0, 10);\n};\n\nconst stripHtml = (html) => {\n  if (!html) return '';\n  return html\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/&amp;/g, '&')\n    .replace(/&nbsp;/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim();\n};\n\nconst missingJobs      = [];\nlet skippedOfficeJobs  = 0;\nlet skippedNoSameDayAppt = 0;\n\nfor (const job of jobs) {\n  try {\n    // Step 1: Does this job have notes?\n    const notesResponse = await this.helpers.httpRequest({\n      method: 'GET',\n      url: `https://api.servicetitan.io/jpm/v2/tenant/${tenantId}/jobs/${job.id}/notes`,\n      headers: { 'Authorization': `Bearer ${stToken}`, 'ST-App-Key': appKey }\n    });\n    const hasNotes = Array.isArray(notesResponse.data) && notesResponse.data.length > 0;\n    if (hasNotes) continue;\n\n    if (!job.lastAppointmentId) {\n      skippedNoSameDayAppt++;\n      continue;\n    }\n\n    // Step 2a: Fetch appointment — for DATE check only.\n    let apptDateStr = '';\n    try {\n      const apptResponse = await this.helpers.httpRequest({\n        method: 'GET',\n        url: `https://api.servicetitan.io/jpm/v2/tenant/${tenantId}/appointments/${job.lastAppointmentId}`,\n        headers: { 'Authorization': `Bearer ${stToken}`, 'ST-App-Key': appKey }\n      });\n      apptDateStr = apptResponse.start || apptResponse.startTime || apptResponse.scheduledStart || '';\n    } catch (_) {\n      apptDateStr = job.completedOn || '';\n    }\n\n    // Step 2b: Fetch technician via dispatch/v2 appointment-assignments.\n    // This is the correct ST API endpoint — returns technicianName directly.\n    let lastTechName = '';\n    try {\n      const assignmentsResponse = await this.helpers.httpRequest({\n        method: 'GET',\n        url: `https://api.servicetitan.io/dispatch/v2/tenant/${tenantId}/appointment-assignments?jobId=${job.id}`,\n        headers: { 'Authorization': `Bearer ${stToken}`, 'ST-App-Key': appKey }\n      });\n      // Filter to this specific appointment, then take the most recently assigned tech.\n      const assignments = (assignmentsResponse.data || [])\n        .filter(a => !job.lastAppointmentId || a.appointmentId === job.lastAppointmentId)\n        .sort((a, b) => new Date(b.assignedOn) - new Date(a.assignedOn));\n      lastTechName = assignments[0]?.technicianName || '';\n    } catch (_) {}\n\n    // Step 3: Same-day appointment check.\n    if (!isSameUTCDate(apptDateStr, job.completedOn)) {\n      skippedNoSameDayAppt++;\n      continue;\n    }\n\n    // Step 4: Skip office/admin staff.\n    if (isExcludedStaff(lastTechName)) {\n      skippedOfficeJobs++;\n      continue;\n    }\n\n    missingJobs.push({\n      jobId:       job.id,\n      jobNumber:   job.jobNumber || String(job.id),\n      jobSummary:  stripHtml(job.summary),\n      completedOn: job.completedOn || null,\n      lastTech:    lastTechName || 'Unknown',\n      customerId:  job.customerId,\n      locationId:  job.locationId\n    });\n\n  } catch (e) {\n    missingJobs.push({\n      jobId:       job.id,\n      jobNumber:   job.jobNumber || String(job.id),\n      jobSummary:  stripHtml(job.summary) + ' [notes check failed]',\n      completedOn: job.completedOn || null,\n      lastTech:    'Unknown',\n      customerId:  job.customerId,\n      locationId:  job.locationId\n    });\n  }\n}\n\nreturn {\n  missingJobs,\n  count:                missingJobs.length,\n  totalJobsChecked:     jobs.length,\n  skippedOfficeJobs,\n  skippedNoSameDayAppt,\n  checkedAt:            new Date().toISOString()\n};"
+      },
+      "id": "check-notes-for-all-jobs",
+      "name": "Check Notes for All Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, -100]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "check-missing-exist",
+              "leftValue": "={{ $json.count }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "any-missing",
+      "name": "Any Missing Notes?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1320, -100]
+    },
+    {
+      "parameters": {},
+      "id": "all-good-noop",
+      "name": "All Jobs Have Notes",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1540, 50]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build the daily digest email listing all jobs missing notes.\n// Columns: Job #, Last Tech, Job Summary, Completed At (Atlantic Time).\n\nconst data             = $input.first().json;\nconst missingJobs      = data.missingJobs || [];\nconst count            = data.count || 0;\nconst totalChecked     = data.totalJobsChecked || 0;\nconst skippedOffice    = data.skippedOfficeJobs || 0;\nconst skippedNoAppt    = data.skippedNoSameDayAppt || 0;\nconst checkedAt        = data.checkedAt;\n\nconst formatDate = (iso) => {\n  if (!iso) return 'Unknown';\n  try {\n    return new Date(iso).toLocaleString('en-US', {\n      timeZone: 'YOUR_TIMEZONE',\n      month: 'short', day: 'numeric', year: 'numeric',\n      hour: '2-digit', minute: '2-digit'\n    }) + ' AT';\n  } catch (e) { return iso; }\n};\n\nconst subject = `[ACTION REQUIRED] ${count} Job${count !== 1 ? 's' : ''} Completed Yesterday With No Notes`;\n\nlet tableRows = '';\nfor (const job of missingJobs) {\n  const summary = job.jobSummary || '(no summary)';\n  const display = summary.length > 120 ? summary.substring(0, 120) + '\\u2026' : summary;\n  tableRows += `\n    <tr>\n      <td style=\"padding:10px 12px;border:1px solid #dee2e6;white-space:nowrap;vertical-align:top;\"><strong>#${job.jobNumber}</strong></td>\n      <td style=\"padding:10px 12px;border:1px solid #dee2e6;white-space:nowrap;vertical-align:top;color:#6c757d;\">${job.lastTech || 'Unknown'}</td>\n      <td style=\"padding:10px 12px;border:1px solid #dee2e6;vertical-align:top;color:#495057;\">${display}</td>\n      <td style=\"padding:10px 12px;border:1px solid #dee2e6;white-space:nowrap;vertical-align:top;\">${formatDate(job.completedOn)}</td>\n    </tr>`;\n}\n\nconst footerNotes = [];\nif (skippedOffice > 0) footerNotes.push(`${skippedOffice} skipped (office staff)`);\nif (skippedNoAppt > 0) footerNotes.push(`${skippedNoAppt} skipped (no same-day appointment)`);\nconst footerExtra = footerNotes.length ? ' &nbsp;|&nbsp; ' + footerNotes.join(' &nbsp;|&nbsp; ') : '';\n\nconst emailBody = `\n<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;max-width:900px;\">\n  <h2 style=\"color:#c0392b;margin-bottom:4px;\">Job Notes Missing &#8212; Daily Alert</h2>\n  <p style=\"color:#6c757d;margin-top:0;\">Generated at ${formatDate(checkedAt)}</p>\n  <p>The following <strong>${count} job${count !== 1 ? 's were' : ' was'} completed yesterday</strong>\n  but had <strong>no technician notes</strong> recorded by 10:00 AM today.\n  Please follow up with the assigned technician(s) as soon as possible.</p>\n  <table style=\"border-collapse:collapse;width:100%;font-size:14px;margin-top:16px;\">\n    <thead>\n      <tr style=\"background-color:#212529;color:#fff;\">\n        <th style=\"padding:10px 12px;border:1px solid #343a40;text-align:left;\">Job #</th>\n        <th style=\"padding:10px 12px;border:1px solid #343a40;text-align:left;\">Last Tech</th>\n        <th style=\"padding:10px 12px;border:1px solid #343a40;text-align:left;\">Job Summary</th>\n        <th style=\"padding:10px 12px;border:1px solid #343a40;text-align:left;\">Completed</th>\n      </tr>\n    </thead>\n    <tbody>${tableRows}</tbody>\n  </table>\n  <div style=\"margin-top:24px;padding:16px;background:#fff3cd;border:1px solid #ffc107;border-radius:4px;\">\n    <strong>Action Required:</strong> Log in to ServiceTitan, search by job number above,\n    and ensure the technician adds their notes. If notes have already been added since\n    this alert was generated, no further action is needed.\n  </div>\n  <p style=\"font-size:12px;color:#6c757d;margin-top:24px;border-top:1px solid #dee2e6;padding-top:12px;\">\n    Total jobs checked: ${totalChecked} &nbsp;|&nbsp; Flagged: ${count}${footerExtra}\n    &nbsp;|&nbsp; Runs daily at 10:00 AM AT.\n  </p>\n</div>`;\n\nreturn { emailSubject: subject, emailBody, count };"
+      },
+      "id": "build-digest-email",
+      "name": "Build Digest Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1540, -250]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $env.MANAGER_EMAILS }}",
+        "subject": "={{ $json.emailSubject }}",
+        "emailType": "html",
+        "message": "={{ $json.emailBody }}",
+        "options": {}
+      },
+      "id": "send-manager-alert",
+      "name": "Send Manager Alert",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [1760, -250],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "GMAIL_CREDENTIAL_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily at 10AM": {
+      "main": [[{ "node": "Get ServiceTitan Token", "type": "main", "index": 0 }]]
+    },
+    "Get ServiceTitan Token": {
+      "main": [[{ "node": "Calculate Date Range", "type": "main", "index": 0 }]]
+    },
+    "Calculate Date Range": {
+      "main": [[{ "node": "Fetch Completed Jobs", "type": "main", "index": 0 }]]
+    },
+    "Fetch Completed Jobs": {
+      "main": [[{ "node": "Has Completed Jobs?", "type": "main", "index": 0 }]]
+    },
+    "Has Completed Jobs?": {
+      "main": [
+        [{ "node": "Check Notes for All Jobs", "type": "main", "index": 0 }],
+        [{ "node": "No Jobs Yesterday",        "type": "main", "index": 0 }]
+      ]
+    },
+    "Check Notes for All Jobs": {
+      "main": [[{ "node": "Any Missing Notes?", "type": "main", "index": 0 }]]
+    },
+    "Any Missing Notes?": {
+      "main": [
+        [{ "node": "Build Digest Email",  "type": "main", "index": 0 }],
+        [{ "node": "All Jobs Have Notes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build Digest Email": {
+      "main": [[{ "node": "Send Manager Alert", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": { "executionOrder": "v1" },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 1,
+  "updatedAt": "2026-02-18T00:00:00.000Z",
+  "versionId": "1"
+}

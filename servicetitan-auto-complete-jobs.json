@@ -1,0 +1,199 @@
+{
+  "name": "ServiceTitan - Auto Complete Jobs When All Appointments Done",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "manual-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, -140]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 40]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://auth.servicetitan.io/connect/token",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/x-www-form-urlencoded"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "client_credentials"
+            },
+            {
+              "name": "client_id",
+              "value": "={{ $env.ST_CLIENT_ID }}"
+            },
+            {
+              "name": "client_secret",
+              "value": "={{ $env.ST_CLIENT_SECRET }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "get-token",
+      "name": "Get ServiceTitan Token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, -40]
+    },
+    {
+      "parameters": {
+        "jsCode": "const tokenData = $input.first().json;\nconst stToken = tokenData.access_token;\nconst tenantId = $env.ST_TENANT_ID;\nconst appKey = $env.ST_APP_KEY;\n\nif (!stToken) throw new Error('Missing ServiceTitan access token');\nif (!tenantId) throw new Error('Missing ST_TENANT_ID env var');\nif (!appKey) throw new Error('Missing ST_APP_KEY env var');\n\nconst lookbackHours = Number($env.ST_APPT_LOOKBACK_HOURS || 72);\nconst maxJobsToProcess = Number($env.ST_MAX_JOBS_PER_RUN || 100);\nconst dryRun = String($env.ST_AUTO_COMPLETE_DRY_RUN || 'false').toLowerCase() === 'true';\n\nconst now = new Date();\nconst startsOnOrAfter = new Date(now.getTime() - lookbackHours * 60 * 60 * 1000).toISOString();\nconst startsBefore = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();\n\nconst baseUrl = 'https://api.servicetitan.io';\nconst headers = {\n  Authorization: `Bearer ${stToken}`,\n  'ST-App-Key': appKey\n};\n\nconst doneStatuses = new Set(['done', 'completed']);\nconst skipJobStatuses = new Set(['completed', 'canceled', 'cancelled']);\n\nasync function apiRequest(method, path, { qs, body } = {}) {\n  const options = {\n    method,\n    url: `${baseUrl}${path}`,\n    headers,\n    qs,\n    json: true\n  };\n  if (body !== undefined) options.body = body;\n  return await this.helpers.httpRequest(options);\n}\n\nasync function fetchPagedAppointments(qsBase) {\n  const all = [];\n  let page = 1;\n  let hasMore = true;\n\n  while (hasMore && page <= 30) {\n    const qs = { ...qsBase, page, pageSize: 200 };\n    const response = await apiRequest.call(this, 'GET', `/jpm/v2/tenant/${tenantId}/appointments`, { qs });\n    const data = Array.isArray(response && response.data) ? response.data : [];\n    all.push(...data);\n    hasMore = Boolean(response && response.hasMore) && data.length > 0;\n    page += 1;\n  }\n\n  return all;\n}\n\nconst candidates = await fetchPagedAppointments.call(this, {\n  startsOnOrAfter,\n  startsBefore\n});\n\nconst candidateJobIds = [...new Set(candidates.map(a => a.jobId).filter(Boolean))].slice(0, maxJobsToProcess);\n\nconst completedJobs = [];\nconst skippedJobs = [];\nconst failedJobs = [];\n\nfor (const jobId of candidateJobIds) {\n  try {\n    const job = await apiRequest.call(this, 'GET', `/jpm/v2/tenant/${tenantId}/jobs/${jobId}`);\n    const currentStatus = String((job && job.status) || '').toLowerCase();\n\n    if (skipJobStatuses.has(currentStatus)) {\n      skippedJobs.push({ jobId, reason: `Job already ${job && job.status ? job.status : 'closed'}` });\n      continue;\n    }\n\n    const appointments = await fetchPagedAppointments.call(this, { jobId });\n    if (!appointments.length) {\n      skippedJobs.push({ jobId, reason: 'No appointments returned for jobId' });\n      continue;\n    }\n\n    const allDone = appointments.every(appt => doneStatuses.has(String((appt && appt.status) || '').toLowerCase()));\n    if (!allDone) {\n      skippedJobs.push({\n        jobId,\n        reason: 'Not all appointments are done',\n        appointmentStatuses: appointments.map(a => (a && a.status) || 'Unknown')\n      });\n      continue;\n    }\n\n    if (dryRun) {\n      completedJobs.push({ jobId, dryRun: true, previousStatus: (job && job.status) || null });\n      continue;\n    }\n\n    let patchResponse;\n    let patchVariant = 'status';\n\n    try {\n      patchResponse = await apiRequest.call(this, 'PATCH', `/jpm/v2/tenant/${tenantId}/jobs/${jobId}`, {\n        body: { status: 'Completed' }\n      });\n    } catch (e1) {\n      patchVariant = 'jobStatus';\n      patchResponse = await apiRequest.call(this, 'PATCH', `/jpm/v2/tenant/${tenantId}/jobs/${jobId}`, {\n        body: { jobStatus: 'Completed' }\n      });\n    }\n\n    completedJobs.push({\n      jobId,\n      previousStatus: (job && job.status) || null,\n      patchVariant,\n      responseStatus: (patchResponse && (patchResponse.status || patchResponse.jobStatus || patchResponse.statusCode)) || null\n    });\n  } catch (error) {\n    failedJobs.push({\n      jobId,\n      message: (error && error.message) || 'Unknown error',\n      statusCode: (error && (error.statusCode || error.status)) || null,\n      details: (error && (error.description || (error.response && error.response.body))) || null\n    });\n  }\n}\n\nreturn {\n  summary: {\n    checkedCandidateJobs: candidateJobIds.length,\n    completedCount: completedJobs.length,\n    skippedCount: skippedJobs.length,\n    failedCount: failedJobs.length,\n    dryRun,\n    lookbackHours,\n    maxJobsToProcess,\n    ranAt: new Date().toISOString()\n  },\n  completedJobs,\n  skippedJobs,\n  failedJobs\n};"
+      },
+      "id": "auto-complete-code",
+      "name": "Find & Complete Eligible Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, -40]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "has-completed",
+              "leftValue": "={{ $json.summary && $json.summary.completedCount ? $json.summary.completedCount : 0 }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "any-completed",
+      "name": "Any Jobs Completed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [760, -40]
+    },
+    {
+      "parameters": {},
+      "id": "completed-noop",
+      "name": "Completed Jobs (Success Path)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [980, -130]
+    },
+    {
+      "parameters": {},
+      "id": "none-noop",
+      "name": "No Eligible Jobs",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [980, 50]
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Get ServiceTitan Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every 15 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Get ServiceTitan Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get ServiceTitan Token": {
+      "main": [
+        [
+          {
+            "node": "Find & Complete Eligible Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find & Complete Eligible Jobs": {
+      "main": [
+        [
+          {
+            "node": "Any Jobs Completed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Jobs Completed?": {
+      "main": [
+        [
+          {
+            "node": "Completed Jobs (Success Path)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Eligible Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 0,
+  "updatedAt": "2026-02-19T00:00:00.000Z",
+  "versionId": "1"
+}

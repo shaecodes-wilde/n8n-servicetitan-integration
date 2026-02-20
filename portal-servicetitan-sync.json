@@ -1,0 +1,830 @@
+{
+  "name": "Portal-ServiceTitan-Sync",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Poll Every 5 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://auth.servicetitan.io/connect/token",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/x-www-form-urlencoded"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "client_credentials"
+            },
+            {
+              "name": "client_id",
+              "value": "={{ $env.ST_CLIENT_ID }}"
+            },
+            {
+              "name": "client_secret",
+              "value": "={{ $env.ST_CLIENT_SECRET }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "st-oauth-token",
+      "name": "Get ServiceTitan Token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Portal.io HMAC-SHA256 Signature Generation\nconst crypto = require('crypto');\n\n// Configuration from environment variables\nconst appId = $env.PORTAL_APP_ID;\nconst secretKey = $env.PORTAL_SECRET_KEY;\nconst userKey = $env.PORTAL_USER_KEY;\n\n// Get the ServiceTitan token from previous node\nconst stToken = $input.first().json.access_token;\n\n// Generate timestamp in RFC 2822 format\nconst timestamp = new Date().toUTCString();\n\n// Calculate ModifiedAfter - look back 10 minutes to overlap polling interval\n// This ensures we don't miss any proposals during polling gaps\nconst modifiedAfter = new Date(Date.now() - 10 * 60 * 1000).toISOString();\n\n// Build the URL for accepted proposals\nconst baseUrl = 'https://api.portal.io/public/proposals';\nconst queryParams = new URLSearchParams({\n  Statuses: 'Accepted',\n  ModifiedAfter: modifiedAfter,\n  PageSize: '50',\n  PageNumber: '1'\n}).toString();\nconst fullUrl = `${baseUrl}?${queryParams}`;\n\n// Build signature string per Portal.io docs:\n// [HTTP Method][Full URL][Timestamp][UserKey]\n// Note: No Content-Type header for GET requests\nconst signatureString = `GET${fullUrl}${timestamp}${userKey}`;\n\n// Generate HMAC-SHA256 signature\nconst hmac = crypto.createHmac('sha256', secretKey);\nhmac.update(signatureString);\nconst signature = hmac.digest('base64');\n\nreturn {\n  portalUrl: fullUrl,\n  portalHeaders: {\n    'Accept': 'application/json',\n    'X-MSS-API-APPID': appId,\n    'X-MSS-CUSTOM-DATE': timestamp,\n    'X-MSS-SIGNATURE': signature,\n    'X-MSS-API-USERKEY': userKey\n  },\n  stToken: stToken,\n  modifiedAfter: modifiedAfter,\n  pollTimestamp: new Date().toISOString()\n};"
+      },
+      "id": "generate-portal-headers",
+      "name": "Generate Portal.io Auth Headers",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.portalUrl }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "={{ $json.portalHeaders.Accept }}"
+            },
+            {
+              "name": "X-MSS-API-APPID",
+              "value": "={{ $json.portalHeaders['X-MSS-API-APPID'] }}"
+            },
+            {
+              "name": "X-MSS-CUSTOM-DATE",
+              "value": "={{ $json.portalHeaders['X-MSS-CUSTOM-DATE'] }}"
+            },
+            {
+              "name": "X-MSS-SIGNATURE",
+              "value": "={{ $json.portalHeaders['X-MSS-SIGNATURE'] }}"
+            },
+            {
+              "name": "X-MSS-API-USERKEY",
+              "value": "={{ $json.portalHeaders['X-MSS-API-USERKEY'] }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "fetch-portal-proposals",
+      "name": "Fetch Portal Accepted Proposals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        0
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-proposals-exist",
+              "leftValue": "={{ $json.proposals }}",
+              "rightValue": "",
+              "operator": {
+                "type": "array",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-proposals-exist",
+      "name": "Has New Proposals?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract proposals array and pass through context\nconst response = $input.first().json;\nconst stToken = $('Generate Portal.io Auth Headers').first().json.stToken;\n\n// Handle potential response formats\nconst proposals = response.proposals || response.data || [];\n\n// Return each proposal as a separate item for processing\nreturn proposals.map(proposal => ({\n  json: {\n    proposalId: String(proposal.id || proposal.proposalId),\n    proposalNumber: proposal.number || proposal.proposalNumber,\n    proposalName: proposal.name || proposal.title,\n    status: proposal.status,\n    lastModified: proposal.lastModifiedDate || proposal.modifiedDate,\n    customerFirstName: proposal.customer?.firstName || '',\n    customerLastName: proposal.customer?.lastName || '',\n    customerEmail: proposal.customer?.contactEmail || proposal.customer?.email || '',\n    customerPhone: proposal.customer?.contactPhone || proposal.customer?.phone || '',\n    customerCompany: proposal.customer?.companyName || '',\n    stToken: stToken\n  }\n}));"
+      },
+      "id": "extract-proposals",
+      "name": "Extract Proposals List",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "loop-proposals",
+      "name": "Process Each Proposal",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        1320,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate Portal.io auth headers for proposal details request\nconst crypto = require('crypto');\n\nconst item = $input.first().json;\nconst proposalId = item.proposalId;\n\n// Configuration from environment variables\nconst appId = $env.PORTAL_APP_ID;\nconst secretKey = $env.PORTAL_SECRET_KEY;\nconst userKey = $env.PORTAL_USER_KEY;\n\n// Generate timestamp\nconst timestamp = new Date().toUTCString();\n\n// Build URL for proposal details\nconst url = `https://api.portal.io/public/proposals/${proposalId}`;\n\n// Build signature string\nconst signatureString = `GET${url}${timestamp}${userKey}`;\n\n// Generate HMAC-SHA256 signature\nconst hmac = crypto.createHmac('sha256', secretKey);\nhmac.update(signatureString);\nconst signature = hmac.digest('base64');\n\nreturn {\n  ...item,\n  detailUrl: url,\n  detailHeaders: {\n    'Accept': 'application/json',\n    'X-MSS-API-APPID': appId,\n    'X-MSS-CUSTOM-DATE': timestamp,\n    'X-MSS-SIGNATURE': signature,\n    'X-MSS-API-USERKEY': userKey\n  }\n};"
+      },
+      "id": "generate-detail-headers",
+      "name": "Generate Detail Auth Headers",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.detailUrl }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "={{ $json.detailHeaders.Accept }}"
+            },
+            {
+              "name": "X-MSS-API-APPID",
+              "value": "={{ $json.detailHeaders['X-MSS-API-APPID'] }}"
+            },
+            {
+              "name": "X-MSS-CUSTOM-DATE",
+              "value": "={{ $json.detailHeaders['X-MSS-CUSTOM-DATE'] }}"
+            },
+            {
+              "name": "X-MSS-SIGNATURE",
+              "value": "={{ $json.detailHeaders['X-MSS-SIGNATURE'] }}"
+            },
+            {
+              "name": "X-MSS-API-USERKEY",
+              "value": "={{ $json.detailHeaders['X-MSS-API-USERKEY'] }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "fetch-proposal-details",
+      "name": "Fetch Proposal Details",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        -100
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract and normalize customer data from proposal details\nconst crypto = require('crypto');\n\nconst prevItem = $('Generate Detail Auth Headers').first().json;\nconst proposal = $input.first().json;\n\n// Helper: Normalize phone number (extract last 10 digits)\nfunction normalizePhone(phone) {\n  if (!phone) return '';\n  const digits = phone.replace(/\\D/g, '');\n  return digits.slice(-10);\n}\n\n// Helper: Normalize address for matching\nfunction normalizeAddress(location) {\n  if (!location) return '';\n  const parts = [\n    location.street || location.address1,\n    location.city,\n    location.stateAbbrev || location.state,\n    location.postalCode || location.zip\n  ].filter(Boolean);\n  return parts.join(', ').toLowerCase().replace(/\\s+/g, ' ').trim();\n}\n\n// Helper: Normalize email\nfunction normalizeEmail(email) {\n  return (email || '').toLowerCase().trim();\n}\n\n// Extract customer data\nconst customer = proposal.customer || {};\nconst location = customer.location || customer.address || {};\n\n// Generate correlation ID for tracking\nconst correlationId = crypto.randomUUID();\n\n// Extract line items from Areas > Options > Items structure\nconst areas = proposal.areas || [];\nconst lineItemsSummary = [];\n\nfor (const area of areas) {\n  const areaItems = {\n    areaName: area.name || 'Unnamed Area',\n    items: []\n  };\n  \n  const options = area.options || [];\n  for (const option of options) {\n    const items = option.items || [];\n    for (const item of items) {\n      areaItems.items.push({\n        name: item.name || 'Unnamed Item',\n        description: item.description || '',\n        itemType: item.itemType || 'Part',\n        quantity: item.quantity || 1,\n        sellPrice: item.sellPrice || 0,\n        cost: item.cost || 0\n      });\n    }\n  }\n  \n  if (areaItems.items.length > 0) {\n    lineItemsSummary.push(areaItems);\n  }\n}\n\n// Extract financial summary\nconst financial = proposal.financialSummary || {};\n\nreturn {\n  // Identifiers\n  proposalId: prevItem.proposalId,\n  proposalNumber: proposal.number || prevItem.proposalNumber,\n  proposalName: proposal.name || prevItem.proposalName,\n  correlationId: correlationId,\n  \n  // Status tracking\n  status: 'NEW',\n  \n  // Customer data (raw)\n  customerName: `${customer.firstName || ''} ${customer.lastName || ''}`.trim(),\n  customerFirstName: customer.firstName || '',\n  customerLastName: customer.lastName || '',\n  customerCompany: customer.companyName || '',\n  customerEmailRaw: customer.contactEmail || customer.email || '',\n  customerPhoneRaw: customer.contactPhone || customer.phone || '',\n  \n  // Customer data (normalized for matching)\n  customerEmail: normalizeEmail(customer.contactEmail || customer.email),\n  customerPhone: normalizePhone(customer.contactPhone || customer.phone),\n  customerAddress: normalizeAddress(location),\n  \n  // Location details\n  locationStreet: location.street || location.address1 || '',\n  locationCity: location.city || '',\n  locationState: location.stateAbbrev || location.state || '',\n  locationZip: location.postalCode || location.zip || '',\n  \n  // Line items\n  lineItemsSummary: lineItemsSummary,\n  \n  // Financial summary\n  partsSubtotal: financial.partsSubtotal || 0,\n  partsTotal: financial.partsTotal || 0,\n  laborTotal: financial.laborTotal || 0,\n  feeTotal: financial.feeTotal || 0,\n  proposalSubtotal: financial.proposalSubtotal || 0,\n  salesTaxTotal: financial.salesTax?.total || 0,\n  proposalTotal: financial.proposalTotal || 0,\n  currency: financial.proposalTotal?.currencyCode || 'USD',\n  \n  // Pass through ServiceTitan token\n  stToken: prevItem.stToken,\n  \n  // Raw proposal data for debugging\n  rawProposal: JSON.stringify(proposal)\n};"
+      },
+      "id": "extract-customer-data",
+      "name": "Extract & Normalize Customer Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.servicetitan.io/crm/v2/tenant/{{ $env.ST_TENANT_ID }}/projects",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.stToken }}"
+            },
+            {
+              "name": "ST-App-Key",
+              "value": "={{ $env.ST_APP_KEY }}"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "pageSize",
+              "value": "100"
+            },
+            {
+              "name": "includeTotal",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "search-st-projects",
+      "name": "Search ServiceTitan Projects",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        -100
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// ADDRESS-PRIMARY Matching Logic (Updated per management guidance)\n// NEVER GUESS - only match when 100% certain (single exact match)\n\nconst proposalData = $('Extract & Normalize Customer Data').first().json;\nconst stResponse = $input.first().json;\nconst stProjects = stResponse.data || [];\n\n// Helper functions (must match the normalization in Extract node)\nfunction normalizePhone(phone) {\n  if (!phone) return '';\n  const digits = String(phone).replace(/\\D/g, '');\n  return digits.slice(-10);\n}\n\nfunction normalizeEmail(email) {\n  return (email || '').toLowerCase().trim();\n}\n\nfunction normalizeName(firstName, lastName) {\n  const fullName = `${firstName || ''} ${lastName || ''}`.trim().toLowerCase();\n  return fullName.replace(/\\s+/g, ' ');\n}\n\nfunction normalizeAddress(street, city, state, zip) {\n  const parts = [street, city, state, zip].filter(Boolean);\n  return parts.join(', ').toLowerCase().replace(/\\s+/g, ' ').trim();\n}\n\n// Matching results (ADDRESS-PRIMARY approach)\nconst matchResults = {\n  exactAddressNamePhoneMatches: [],\n  exactAddressMatches: [],\n  exactNamePhoneMatches: []\n};\n\n// Search through all ServiceTitan projects\nfor (const project of stProjects) {\n  const customer = project.customer || {};\n  const location = project.location || customer.address || {};\n  \n  // Extract and normalize ServiceTitan data\n  const stName = normalizeName(customer.firstName, customer.lastName);\n  const stPhone = normalizePhone(customer.phone || customer.mobile || customer.phoneNumber);\n  const stAddress = normalizeAddress(\n    location.street || location.address,\n    location.city,\n    location.state,\n    location.zip || location.postalCode\n  );\n  \n  const projectInfo = {\n    projectId: project.id,\n    customerId: customer.id,\n    locationId: location.id,\n    projectName: project.name || customer.name,\n    customerName: customer.name || `${customer.firstName || ''} ${customer.lastName || ''}`.trim(),\n    customerEmail: customer.email,\n    customerPhone: customer.phone || customer.mobile,\n    address: stAddress,\n    status: project.status\n  };\n  \n  const portalName = normalizeName(proposalData.customerFirstName, proposalData.customerLastName);\n  \n  // Rule 1: ADDRESS-PRIMARY - Address + Name + Phone (highest confidence)\n  if (proposalData.customerAddress && portalName && proposalData.customerPhone &&\n      stAddress === proposalData.customerAddress &&\n      stName === portalName &&\n      stPhone === proposalData.customerPhone) {\n    matchResults.exactAddressNamePhoneMatches.push(projectInfo);\n  }\n  // Rule 2: Address alone (medium confidence)\n  else if (proposalData.customerAddress && stAddress === proposalData.customerAddress) {\n    matchResults.exactAddressMatches.push(projectInfo);\n  }\n  // Rule 3: Name + Phone (medium confidence)\n  else if (portalName && proposalData.customerPhone &&\n           stName === portalName && stPhone === proposalData.customerPhone) {\n    matchResults.exactNamePhoneMatches.push(projectInfo);\n  }\n}\n\n// Determine match outcome using priority hierarchy\nlet result = {\n  ...proposalData,\n  matchFound: false,\n  matchType: 'NONE',\n  matchConfidence: 'NONE',\n  serviceTitanProjectId: null,\n  serviceTitanCustomerId: null,\n  serviceTitanLocationId: null,\n  matchDetails: null,\n  matchCandidates: [],\n  allProjectsCount: stProjects.length\n};\n\n// Priority 1: Address + Name + Phone (highest confidence)\nif (matchResults.exactAddressNamePhoneMatches.length === 1) {\n  const match = matchResults.exactAddressNamePhoneMatches[0];\n  result.matchFound = true;\n  result.matchType = 'EXACT_ADDRESS_NAME_PHONE';\n  result.matchConfidence = 'HIGH';\n  result.serviceTitanProjectId = match.projectId;\n  result.serviceTitanCustomerId = match.customerId;\n  result.serviceTitanLocationId = match.locationId;\n  result.matchDetails = match;\n  result.status = 'MATCHED';\n}\n// Priority 2: Address alone (medium confidence)\nelse if (matchResults.exactAddressMatches.length === 1) {\n  const match = matchResults.exactAddressMatches[0];\n  result.matchFound = true;\n  result.matchType = 'EXACT_ADDRESS';\n  result.matchConfidence = 'MEDIUM';\n  result.serviceTitanProjectId = match.projectId;\n  result.serviceTitanCustomerId = match.customerId;\n  result.serviceTitanLocationId = match.locationId;\n  result.matchDetails = match;\n  result.status = 'MATCHED';\n}\n// Priority 3: Name + Phone (medium confidence)\nelse if (matchResults.exactNamePhoneMatches.length === 1) {\n  const match = matchResults.exactNamePhoneMatches[0];\n  result.matchFound = true;\n  result.matchType = 'EXACT_NAME_PHONE';\n  result.matchConfidence = 'MEDIUM';\n  result.serviceTitanProjectId = match.projectId;\n  result.serviceTitanCustomerId = match.customerId;\n  result.serviceTitanLocationId = match.locationId;\n  result.matchDetails = match;\n  result.status = 'MATCHED';\n}\n// UNCERTAIN: Multiple matches found\nelse if (matchResults.exactAddressNamePhoneMatches.length > 1 ||\n         matchResults.exactAddressMatches.length > 1 ||\n         matchResults.exactNamePhoneMatches.length > 1) {\n  result.matchFound = false;\n  result.matchType = 'UNCERTAIN';\n  result.matchConfidence = 'NONE';\n  result.status = 'NEEDS_REVIEW';\n  result.matchCandidates = [\n    ...matchResults.exactAddressNamePhoneMatches,\n    ...matchResults.exactAddressMatches,\n    ...matchResults.exactNamePhoneMatches\n  ];\n}\n// NO MATCH: Zero matches found\nelse {\n  result.matchFound = false;\n  result.matchType = 'NONE';\n  result.matchConfidence = 'NONE';\n  result.status = 'NEEDS_REVIEW';\n  // Include first 10 projects as potential admin review candidates\n  result.matchCandidates = stProjects.slice(0, 10).map(p => ({\n    projectId: p.id,\n    projectName: p.name,\n    customerName: p.customer?.name,\n    customerEmail: p.customer?.email,\n    customerPhone: p.customer?.phone,\n    address: normalizeAddress(\n      p.location?.street,\n      p.location?.city,\n      p.location?.state,\n      p.location?.zip\n    )\n  }));\n}\n\nreturn result;"
+      },
+      "id": "matching-logic",
+      "name": "Deterministic Matching Logic",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.status }}",
+                    "rightValue": "MATCHED",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "matched"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.status }}",
+                    "rightValue": "NEEDS_REVIEW",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "needs_review"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "route-by-match",
+      "name": "Route by Match Status",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [
+        2640,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build Estimate Description for PORPOSAL-PRT Service Item\nconst data = $input.first().json;\n\n// Build estimate description with ALL line items\nlet estimateDescription = '';\n\n// Header with proposal info\nestimateDescription += `Portal Proposal #${data.proposalNumber}\\n`;\nestimateDescription += `Customer: ${data.customerName}\\n`;\nestimateDescription += `Address: ${data.locationStreet}, ${data.locationCity}, ${data.locationState} ${data.locationZip}\\n\\n`;\n\n// Line Items by Area\nconst lineItems = data.lineItemsSummary || [];\nfor (const area of lineItems) {\n  estimateDescription += `AREA: ${area.areaName}\\n`;\n  for (const item of area.items) {\n    const price = typeof item.sellPrice === 'number' ? item.sellPrice.toFixed(2) : '0.00';\n    const qty = item.quantity || 1;\n    estimateDescription += `  - ${item.name}: ${qty} x $${price}\\n`;\n    if (item.description) {\n      estimateDescription += `    ${item.description}\\n`;\n    }\n  }\n  estimateDescription += '\\n';\n}\n\n// Financial Summary\nconst formatCurrency = (val) => {\n  const num = typeof val === 'number' ? val : parseFloat(val) || 0;\n  return '$' + num.toFixed(2);\n};\n\nestimateDescription += `Parts: ${formatCurrency(data.partsTotal)}\\n`;\nestimateDescription += `Labor: ${formatCurrency(data.laborTotal)}\\n`;\nestimateDescription += `Fees: ${formatCurrency(data.feeTotal)}\\n`;\nestimateDescription += `Subtotal: ${formatCurrency(data.proposalSubtotal)}\\n`;\nestimateDescription += `Tax: ${formatCurrency(data.salesTaxTotal)}\\n`;\nestimateDescription += `TOTAL: ${formatCurrency(data.proposalTotal)}\\n\\n`;\n\n// Portal Link\nestimateDescription += `Portal Link: https://portal.io/proposals/${data.proposalId}`;\n\n// Estimate name\nconst estimateName = `Portal.io - ${data.proposalName}`;\n\nreturn {\n  ...data,\n  estimateName: estimateName,\n  estimateDescription: estimateDescription\n};"
+      },
+      "id": "build-estimate-description",
+      "name": "Build Estimate Description",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2900,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.servicetitan.io/sales/v2/tenant/{{ $env.ST_TENANT_ID }}/estimates",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.stToken }}"
+            },
+            {
+              "name": "ST-App-Key",
+              "value": "={{ $env.ST_APP_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"name\": {{ JSON.stringify($json.estimateName) }},\n  \"customerId\": {{ $json.serviceTitanCustomerId }},\n  \"locationId\": {{ $json.serviceTitanLocationId }},\n  \"items\": [\n    {\n      \"skuId\": 69331115,\n      \"description\": {{ JSON.stringify($json.estimateDescription) }},\n      \"qty\": 1,\n      \"unitRate\": {{ $json.proposalTotal }}\n    }\n  ]\n}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "create-estimate",
+      "name": "Create Estimate",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3120,
+        -200
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.servicetitan.io/jpm/v2/tenant/{{ $env.ST_TENANT_ID }}/projects/{{ $('Build Estimate Description').first().json.serviceTitanProjectId }}/notes",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Build Estimate Description').first().json.stToken }}"
+            },
+            {
+              "name": "ST-App-Key",
+              "value": "={{ $env.ST_APP_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"text\": {{ JSON.stringify('Portal proposal #' + $('Build Estimate Description').first().json.proposalNumber + ' matched to ServiceTitan project #' + $('Build Estimate Description').first().json.serviceTitanProjectId + '. Estimate #' + ($('Create Estimate').first().json.id || 'unknown') + ' created at ' + (new Date().toISOString()) + '.') }},\n  \"pinToTop\": false\n}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "create-simplified-note",
+      "name": "Create Simplified Note",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3340,
+        -200
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Mark as UPLOADED and prepare success response\nconst uploadData = $('Build Estimate Description').first().json;\nconst estimateResponse = $('Create Estimate').first().json;\nconst noteResponse = $input.first().json;\n\nreturn {\n  success: true,\n  proposalId: uploadData.proposalId,\n  proposalNumber: uploadData.proposalNumber,\n  correlationId: uploadData.correlationId,\n  status: 'UPLOADED',\n  serviceTitanProjectId: uploadData.serviceTitanProjectId,\n  serviceTitanCustomerId: uploadData.serviceTitanCustomerId,\n  serviceTitanLocationId: uploadData.serviceTitanLocationId,\n  matchType: uploadData.matchType,\n  estimateId: estimateResponse.id || 'unknown',\n  noteId: noteResponse.id || 'unknown',\n  uploadedAt: new Date().toISOString()\n};"
+      },
+      "id": "mark-uploaded",
+      "name": "Mark as UPLOADED",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3560,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare deterministic review email data (no AI)\nconst proposalData = $('Deterministic Matching Logic').first().json;\n\nlet emailBody = `\n<h2>Proposal Matching Review Required</h2>\n\n<p><strong>This proposal could not be automatically matched to a ServiceTitan project.</strong></p>\n\n<hr>\n\n<h3>Portal.io Proposal Details</h3>\n<table border=\"1\" cellpadding=\"8\" cellspacing=\"0\" style=\"border-collapse: collapse;\">\n  <tr><td><strong>Proposal #</strong></td><td>${proposalData.proposalNumber}</td></tr>\n  <tr><td><strong>Name</strong></td><td>${proposalData.proposalName}</td></tr>\n  <tr><td><strong>Customer</strong></td><td>${proposalData.customerName}${proposalData.customerCompany ? ' (' + proposalData.customerCompany + ')' : ''}</td></tr>\n  <tr><td><strong>Email</strong></td><td>${proposalData.customerEmailRaw || 'Not provided'}</td></tr>\n  <tr><td><strong>Phone</strong></td><td>${proposalData.customerPhoneRaw || 'Not provided'}</td></tr>\n  <tr><td><strong>Address</strong></td><td>${proposalData.locationStreet}, ${proposalData.locationCity}, ${proposalData.locationState} ${proposalData.locationZip}</td></tr>\n  <tr><td><strong>Total</strong></td><td>$${proposalData.proposalTotal}</td></tr>\n</table>\n\n<hr>\n\n<h3>Potential ServiceTitan Candidates</h3>\n`;\n\nconst candidates = proposalData.matchCandidates || [];\nif (candidates.length > 0) {\n  emailBody += '<table border=\"1\" cellpadding=\"8\" cellspacing=\"0\" style=\"border-collapse: collapse;\">';\n  emailBody += '<tr style=\"background-color: #f0f0f0;\"><th>Project ID</th><th>Customer</th><th>Email</th><th>Phone</th><th>Address</th></tr>';\n  for (const c of candidates) {\n    emailBody += `<tr>\n      <td><strong>${c.projectId}</strong></td>\n      <td>${c.customerName || 'N/A'}</td>\n      <td>${c.customerEmail || 'N/A'}</td>\n      <td>${c.customerPhone || 'N/A'}</td>\n      <td>${c.address || 'N/A'}</td>\n    </tr>`;\n  }\n  emailBody += '</table>';\n} else {\n  emailBody += '<p><strong>No potential matches found in ServiceTitan.</strong></p>';\n}\n\nemailBody += `\n<hr>\n\n<h3>To Approve This Match</h3>\n<p>Reply with (replace PROJECT_ID):</p>\n<pre style=\"background-color: #e9ecef; padding: 15px; border-radius: 5px; font-family: monospace;\">\nApprove correlationId=${proposalData.correlationId} proposalId=${proposalData.proposalId} projectId=PROJECT_ID\n</pre>\n\n<hr>\n\n<p style=\"font-size: 12px; color: #666;\">\n  <strong>Correlation ID:</strong> ${proposalData.correlationId}<br>\n  <strong>Portal Proposal ID:</strong> ${proposalData.proposalId}<br>\n  <strong>Match Type:</strong> ${proposalData.matchType}<br>\n  <strong>Total Projects Searched:</strong> ${proposalData.allProjectsCount}\n</p>\n`;\n\nreturn {\n  ...proposalData,\n  emailSubject: `[ACTION REQUIRED] Portal Proposal #${proposalData.proposalNumber} Needs Matching Review`,\n  emailBody,\n  status: 'REVIEW_SENT'\n};"
+      },
+      "id": "prepare-review-email",
+      "name": "Prepare Review Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3120,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $env.ADMIN_EMAIL }}",
+        "subject": "={{ $json.emailSubject }}",
+        "emailType": "html",
+        "message": "={{ $json.emailBody }}",
+        "options": {}
+      },
+      "id": "send-review-email",
+      "name": "Send Review Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        3340,
+        0
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "GMAIL_CREDENTIAL_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Mark as REVIEW_SENT and prepare response\nconst data = $('Prepare Review Email').first().json;\n\nreturn {\n  success: true,\n  proposalId: data.proposalId,\n  proposalNumber: data.proposalNumber,\n  correlationId: data.correlationId,\n  status: 'REVIEW_SENT',\n  matchType: data.matchType,\n  sentAt: new Date().toISOString()\n};"
+      },
+      "id": "mark-review-sent",
+      "name": "Mark as REVIEW_SENT",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3560,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Error handler - mark as FAILED\nconst error = $input.first().json;\n\nreturn {\n  success: false,\n  status: 'FAILED',\n  errorMessage: error.message || JSON.stringify(error),\n  failedAt: new Date().toISOString()\n};"
+      },
+      "id": "error-handler",
+      "name": "Mark as FAILED",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2900,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $env.ADMIN_EMAIL }}",
+        "subject": "=[ERROR] Portal-ServiceTitan Sync Failed",
+        "emailType": "html",
+        "message": "=<h2>Workflow Error Alert</h2>\n<p>The Portal-ServiceTitan sync workflow encountered an error.</p>\n<pre>{{ JSON.stringify($json, null, 2) }}</pre>\n<p>Please check the n8n workflow logs for details.</p>",
+        "options": {}
+      },
+      "id": "send-error-alert",
+      "name": "Send Error Alert",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        3120,
+        100
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "GMAIL_CREDENTIAL_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "no-new-proposals",
+      "name": "No New Proposals",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1100,
+        100
+      ]
+    }
+  ],
+  "connections": {
+    "Poll Every 5 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Get ServiceTitan Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get ServiceTitan Token": {
+      "main": [
+        [
+          {
+            "node": "Generate Portal.io Auth Headers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Portal.io Auth Headers": {
+      "main": [
+        [
+          {
+            "node": "Fetch Portal Accepted Proposals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Portal Accepted Proposals": {
+      "main": [
+        [
+          {
+            "node": "Has New Proposals?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has New Proposals?": {
+      "main": [
+        [
+          {
+            "node": "Extract Proposals List",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No New Proposals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Proposals List": {
+      "main": [
+        [
+          {
+            "node": "Process Each Proposal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Each Proposal": {
+      "main": [
+        [
+          {
+            "node": "Generate Detail Auth Headers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Detail Auth Headers": {
+      "main": [
+        [
+          {
+            "node": "Fetch Proposal Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Proposal Details": {
+      "main": [
+        [
+          {
+            "node": "Extract & Normalize Customer Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract & Normalize Customer Data": {
+      "main": [
+        [
+          {
+            "node": "Search ServiceTitan Projects",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search ServiceTitan Projects": {
+      "main": [
+        [
+          {
+            "node": "Deterministic Matching Logic",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deterministic Matching Logic": {
+      "main": [
+        [
+          {
+            "node": "Route by Match Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Match Status": {
+      "main": [
+        [
+          {
+            "node": "Build Estimate Description",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Review Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark as FAILED",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Estimate Description": {
+      "main": [
+        [
+          {
+            "node": "Create Estimate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Estimate": {
+      "main": [
+        [
+          {
+            "node": "Create Simplified Note",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Simplified Note": {
+      "main": [
+        [
+          {
+            "node": "Mark as UPLOADED",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Review Email": {
+      "main": [
+        [
+          {
+            "node": "Send Review Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Review Email": {
+      "main": [
+        [
+          {
+            "node": "Mark as REVIEW_SENT",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark as FAILED": {
+      "main": [
+        [
+          {
+            "node": "Send Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 1,
+  "updatedAt": "2024-01-15T00:00:00.000Z",
+  "versionId": "1"
+}

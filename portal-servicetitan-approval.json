@@ -1,0 +1,552 @@
+{
+  "name": "Portal-ServiceTitan-Approval-Handler",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "filters": {
+          "q": "subject:(Re: [ACTION REQUIRED]) is:unread"
+        },
+        "options": {
+          "downloadAttachments": false
+        },
+        "simple": false
+      },
+      "id": "gmail-trigger",
+      "name": "Watch for Approval Emails",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "GMAIL_CREDENTIAL_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Approval Email\n// Expected format: Approve correlationId=<uuid> proposalId=<id> projectId=<id>\n\nconst email = $input.first().json;\n\n// Extract email body from various possible locations\nlet body = '';\nif (email.text) {\n  body = email.text;\n} else if (email.snippet) {\n  body = email.snippet;\n} else if (email.payload?.body?.data) {\n  body = Buffer.from(email.payload.body.data, 'base64').toString('utf8');\n} else if (email.payload?.parts) {\n  for (const part of email.payload.parts) {\n    if (part.mimeType === 'text/plain' && part.body?.data) {\n      body = Buffer.from(part.body.data, 'base64').toString('utf8');\n      break;\n    }\n  }\n}\n\nconst fromHeader = email.payload?.headers?.find(h => h.name.toLowerCase() === 'from');\nconst fromEmail = fromHeader?.value || email.from || 'unknown';\n\nconst subjectHeader = email.payload?.headers?.find(h => h.name.toLowerCase() === 'subject');\nconst subject = subjectHeader?.value || email.subject || '';\n\nconst approvalPattern = /Approve\\s+correlationId=([a-f0-9-]+)\\s+proposalId=([a-zA-Z0-9-]+)\\s+projectId=(\\d+)/i;\nconst match = body.match(approvalPattern);\n\nlet result = {\n  emailId: email.id,\n  threadId: email.threadId,\n  fromEmail,\n  subject,\n  rawBody: body,\n  receivedAt: new Date().toISOString()\n};\n\nif (match) {\n  result.isValid = true;\n  result.correlationId = match[1];\n  result.proposalId = match[2];\n  result.projectId = match[3];\n  result.parseMessage = 'Successfully parsed approval command';\n} else {\n  result.isValid = false;\n  result.correlationId = null;\n  result.proposalId = null;\n  result.projectId = null;\n  result.parseMessage = 'Could not parse approval command. Expected format: Approve correlationId=<uuid> proposalId=<id> projectId=<id>';\n}\n\nreturn result;"
+      },
+      "id": "parse-approval",
+      "name": "Parse Approval Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-valid",
+              "leftValue": "={{ $json.isValid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-valid-approval",
+      "name": "Valid Approval Format?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Invalid approval - log and exit\nconst data = $input.first().json;\n\nconsole.log('Invalid approval email received:', {\n  from: data.fromEmail,\n  subject: data.subject,\n  parseMessage: data.parseMessage\n});\n\nreturn {\n  status: 'INVALID_FORMAT',\n  message: data.parseMessage,\n  emailId: data.emailId,\n  processedAt: new Date().toISOString()\n};"
+      },
+      "id": "log-invalid",
+      "name": "Log Invalid Approval",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://auth.servicetitan.io/connect/token",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/x-www-form-urlencoded"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "client_credentials"
+            },
+            {
+              "name": "client_id",
+              "value": "={{ $env.ST_CLIENT_ID }}"
+            },
+            {
+              "name": "client_secret",
+              "value": "={{ $env.ST_CLIENT_SECRET }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "get-st-token",
+      "name": "Get ServiceTitan Token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        -100
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Combine approval data with ST token\nconst approvalData = $('Parse Approval Email').first().json;\nconst tokenResponse = $input.first().json;\n\nreturn {\n  ...approvalData,\n  stToken: tokenResponse.access_token,\n  status: 'APPROVED'\n};"
+      },
+      "id": "combine-data",
+      "name": "Combine Approval Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build Portal.io auth headers for proposal details request\nconst crypto = require('crypto');\n\nconst data = $input.first().json;\nconst proposalId = data.proposalId;\n\nconst appId = $env.PORTAL_APP_ID;\nconst secretKey = $env.PORTAL_SECRET_KEY;\nconst userKey = $env.PORTAL_USER_KEY;\n\nconst timestamp = new Date().toUTCString();\nconst url = `https://api.portal.io/public/proposals/${proposalId}`;\nconst signatureString = `GET${url}${timestamp}${userKey}`;\n\nconst hmac = crypto.createHmac('sha256', secretKey);\nhmac.update(signatureString);\nconst signature = hmac.digest('base64');\n\nreturn {\n  ...data,\n  detailUrl: url,\n  detailHeaders: {\n    'Accept': 'application/json',\n    'X-MSS-API-APPID': appId,\n    'X-MSS-CUSTOM-DATE': timestamp,\n    'X-MSS-SIGNATURE': signature,\n    'X-MSS-API-USERKEY': userKey\n  }\n};"
+      },
+      "id": "prepare-upload",
+      "name": "Prepare Portal Detail Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        -220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build estimate payload and simplified project note from Portal proposal\nconst ctx = $('Prepare Portal Detail Request').first().json;\nconst proposal = $input.first().json;\n\nconst customer = proposal.customer || {};\nconst location = customer.location || customer.address || {};\nconst financial = proposal.financialSummary || {};\n\nfunction formatCurrency(val) {\n  const num = typeof val === 'number' ? val : parseFloat(val) || 0;\n  return '$' + num.toFixed(2);\n}\n\nconst proposalNumber = proposal.number || ctx.proposalId;\nconst proposalName = proposal.name || 'Portal Proposal';\n\nlet estimateDescription = '';\nestimateDescription += `Portal Proposal #${proposalNumber}\\n`;\nestimateDescription += `Customer: ${(customer.firstName || '') + ' ' + (customer.lastName || '')}\\n`;\nestimateDescription += `Address: ${location.street || location.address1 || ''}, ${location.city || ''}, ${location.stateAbbrev || location.state || ''} ${location.postalCode || location.zip || ''}\\n\\n`;\n\nconst areas = proposal.areas || [];\nfor (const area of areas) {\n  estimateDescription += `AREA: ${area.name || 'Unnamed Area'}\\n`;\n  for (const option of area.options || []) {\n    for (const item of option.items || []) {\n      const qty = item.quantity || 1;\n      const price = typeof item.sellPrice === 'number' ? item.sellPrice.toFixed(2) : '0.00';\n      estimateDescription += `  - ${item.name || 'Unnamed Item'}: ${qty} x $${price}\\n`;\n      if (item.description) estimateDescription += `    ${item.description}\\n`;\n    }\n  }\n  estimateDescription += '\\n';\n}\n\nestimateDescription += `Parts: ${formatCurrency(financial.partsTotal)}\\n`;\nestimateDescription += `Labor: ${formatCurrency(financial.laborTotal)}\\n`;\nestimateDescription += `Fees: ${formatCurrency(financial.feeTotal)}\\n`;\nestimateDescription += `Subtotal: ${formatCurrency(financial.proposalSubtotal)}\\n`;\nestimateDescription += `Tax: ${formatCurrency(financial.salesTax?.total)}\\n`;\nestimateDescription += `TOTAL: ${formatCurrency(financial.proposalTotal)}\\n\\n`;\nestimateDescription += `Portal Link: https://portal.io/proposals/${ctx.proposalId}`;\n\nconst estimateName = `Portal.io - ${proposalName}`;\nconst proposalTotal = typeof financial.proposalTotal === 'number' ? financial.proposalTotal : parseFloat(financial.proposalTotal) || 0;\n\nconst noteContent = [\n  'Portal.io Proposal Uploaded',\n  `Timestamp: ${new Date().toISOString()}`,\n  `Proposal: ${proposalName}`,\n  `Match: MANUAL_APPROVAL`\n].join('\\n');\n\nreturn {\n  ...ctx,\n  proposalNumber,\n  proposalName,\n  serviceTitanProjectId: Number(ctx.projectId),\n  estimateName,\n  estimateDescription,\n  proposalTotal,\n  noteContent\n};"
+      },
+      "id": "format-approval-note",
+      "name": "Build Estimate + Note",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.servicetitan.io/sales/v2/tenant/{{ $env.ST_TENANT_ID }}/estimates",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.stToken }}"
+            },
+            {
+              "name": "ST-App-Key",
+              "value": "={{ $env.ST_APP_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"name\": {{ JSON.stringify($json.estimateName) }},\n  \"customerId\": {{ $json.serviceTitanCustomerId }},\n  \"locationId\": {{ $json.serviceTitanLocationId }},\n  \"items\": [\n    {\n      \"skuId\": 69331115,\n      \"description\": {{ JSON.stringify($json.estimateDescription) }},\n      \"qty\": 1,\n      \"unitRate\": {{ $json.proposalTotal }}\n    }\n  ]\n}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "create-estimate",
+      "name": "Create Estimate",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        -100
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Mark as uploaded and prepare confirmation\nconst uploadData = $('Build Estimate + Note').first().json;\nconst estimateResponse = $('Create Estimate').first().json;\nconst noteResponse = $input.first().json;\n\nreturn {\n  success: true,\n  status: 'UPLOADED',\n  correlationId: uploadData.correlationId,\n  proposalId: uploadData.proposalId,\n  proposalNumber: uploadData.proposalNumber,\n  projectId: uploadData.projectId,\n  estimateId: estimateResponse.id || 'unknown',\n  noteId: noteResponse.id || 'unknown',\n  approvedBy: uploadData.fromEmail,\n  uploadedAt: new Date().toISOString()\n};"
+      },
+      "id": "mark-uploaded",
+      "name": "Mark as UPLOADED",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $env.ADMIN_EMAIL }}",
+        "subject": "=[COMPLETED] Portal Proposal Successfully Uploaded ({{ $json.correlationId }})",
+        "emailType": "html",
+        "message": "=<h2>Proposal Successfully Processed</h2>\n\n<p>The approved Portal.io proposal has been uploaded to ServiceTitan.</p>\n\n<table border=\"1\" cellpadding=\"8\" cellspacing=\"0\" style=\"border-collapse: collapse;\">\n  <tr><td><strong>Correlation ID</strong></td><td>{{ $json.correlationId }}</td></tr>\n  <tr><td><strong>Portal Proposal ID</strong></td><td>{{ $json.proposalId }}</td></tr>\n  <tr><td><strong>Portal Proposal #</strong></td><td>{{ $json.proposalNumber }}</td></tr>\n  <tr><td><strong>ServiceTitan Project ID</strong></td><td>{{ $json.projectId }}</td></tr>\n  <tr><td><strong>Estimate ID</strong></td><td>{{ $json.estimateId }}</td></tr>\n  <tr><td><strong>Note ID</strong></td><td>{{ $json.noteId }}</td></tr>\n  <tr><td><strong>Approved By</strong></td><td>{{ $json.approvedBy }}</td></tr>\n  <tr><td><strong>Uploaded At</strong></td><td>{{ $json.uploadedAt }}</td></tr>\n</table>",
+        "options": {}
+      },
+      "id": "send-confirmation",
+      "name": "Send Confirmation Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2420,
+        -100
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "GMAIL_CREDENTIAL_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.detailUrl }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "={{ $json.detailHeaders.Accept }}"
+            },
+            {
+              "name": "X-MSS-API-APPID",
+              "value": "={{ $json.detailHeaders[\"X-MSS-API-APPID\"] }}"
+            },
+            {
+              "name": "X-MSS-CUSTOM-DATE",
+              "value": "={{ $json.detailHeaders[\"X-MSS-CUSTOM-DATE\"] }}"
+            },
+            {
+              "name": "X-MSS-SIGNATURE",
+              "value": "={{ $json.detailHeaders[\"X-MSS-SIGNATURE\"] }}"
+            },
+            {
+              "name": "X-MSS-API-USERKEY",
+              "value": "={{ $json.detailHeaders[\"X-MSS-API-USERKEY\"] }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "fetch-proposal-details",
+      "name": "Fetch Proposal Details",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        -220
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.servicetitan.io/crm/v2/tenant/{{ $env.ST_TENANT_ID }}/projects/{{ $json.serviceTitanProjectId }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.stToken }}"
+            },
+            {
+              "name": "ST-App-Key",
+              "value": "={{ $env.ST_APP_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "fetch-project-details",
+      "name": "Fetch Project Details",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        -100
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Enrich with customerId and locationId from approved project\nconst base = $('Build Estimate + Note').first().json;\nconst project = $input.first().json || {};\n\nconst customerId = project.customer?.id || null;\nconst locationId = project.location?.id || null;\n\nreturn {\n  ...base,\n  serviceTitanCustomerId: customerId,\n  serviceTitanLocationId: locationId\n};"
+      },
+      "id": "enrich-st-ids",
+      "name": "Enrich ST IDs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        -20
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.servicetitan.io/jpm/v2/tenant/{{ $env.ST_TENANT_ID }}/projects/{{ $('Build Estimate + Note').first().json.serviceTitanProjectId }}/notes",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Build Estimate + Note').first().json.stToken }}"
+            },
+            {
+              "name": "ST-App-Key",
+              "value": "={{ $env.ST_APP_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"text\": {{ JSON.stringify('Portal.io Proposal Uploaded\\nTimestamp: ' + (new Date().toISOString()) + '\\nProposal: ' + $('Build Estimate + Note').first().json.proposalName + '\\nEstimate: #' + ($('Create Estimate').first().json.id || 'unknown') + '\\nMatch: MANUAL_APPROVAL') }},\n  \"pinToTop\": false\n}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "create-simplified-note",
+      "name": "Create Simplified Note",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        -100
+      ],
+      "continueOnFail": true
+    }
+  ],
+  "connections": {
+    "Watch for Approval Emails": {
+      "main": [
+        [
+          {
+            "node": "Parse Approval Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Approval Email": {
+      "main": [
+        [
+          {
+            "node": "Valid Approval Format?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Approval Format?": {
+      "main": [
+        [
+          {
+            "node": "Get ServiceTitan Token",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Invalid Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get ServiceTitan Token": {
+      "main": [
+        [
+          {
+            "node": "Combine Approval Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Combine Approval Data": {
+      "main": [
+        [
+          {
+            "node": "Prepare Portal Detail Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark as UPLOADED": {
+      "main": [
+        [
+          {
+            "node": "Send Confirmation Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Portal Detail Request": {
+      "main": [
+        [
+          {
+            "node": "Fetch Proposal Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Proposal Details": {
+      "main": [
+        [
+          {
+            "node": "Build Estimate + Note",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Estimate + Note": {
+      "main": [
+        [
+          {
+            "node": "Fetch Project Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Project Details": {
+      "main": [
+        [
+          {
+            "node": "Enrich ST IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enrich ST IDs": {
+      "main": [
+        [
+          {
+            "node": "Create Estimate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Estimate": {
+      "main": [
+        [
+          {
+            "node": "Create Simplified Note",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Simplified Note": {
+      "main": [
+        [
+          {
+            "node": "Mark as UPLOADED",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 1,
+  "updatedAt": "2024-01-15T00:00:00.000Z",
+  "versionId": "1"
+}
